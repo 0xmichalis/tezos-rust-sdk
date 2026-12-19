@@ -1924,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "tezos-contract"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "async-trait",
  "derive_more",
@@ -1938,7 +1938,7 @@ dependencies = [
 
 [[package]]
 name = "tezos-core"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "blake2",
  "bs58",
@@ -1958,7 +1958,7 @@ dependencies = [
 
 [[package]]
 name = "tezos-michelson"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "chrono",
  "derive_more",
@@ -1975,7 +1975,7 @@ dependencies = [
 
 [[package]]
 name = "tezos-operation"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "chrono",
  "derive_more",
@@ -1989,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "tezos-rpc"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "async-trait",
  "chrono",

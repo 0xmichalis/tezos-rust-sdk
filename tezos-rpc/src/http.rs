@@ -43,10 +43,16 @@ pub mod default {
     use crate::models::error::RpcError;
 
     use super::*;
-    use reqwest::{header::CONTENT_TYPE, Client, Response};
+    use reqwest::{header::CONTENT_TYPE, Client, RequestBuilder, Response, StatusCode};
     use std::time::Duration;
 
     const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+    /// Public RPC gateways answer 429 or 503 when they rate limit a client or
+    /// run out of node capacity, before the request reaches a node. TzKT's
+    /// capacity errors come in bursts of a few seconds, so the retries wait
+    /// 7.5 s in total before giving up.
+    const MAX_RETRIES: u32 = 4;
+    const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
 
     async fn read_bounded(mut response: Response) -> Result<Vec<u8>, Error> {
         if response
@@ -73,11 +79,32 @@ pub mod default {
     pub struct HttpClient {
         rpc_endpoint: String,
         client: Client,
+        first_retry_delay: Duration,
     }
 
     impl HttpClient {
         fn url(&self, path: &str) -> String {
             format!("{}{}", self.rpc_endpoint, path)
+        }
+
+        /// Sends a read, retrying 429 and 503 with doubling delays.
+        async fn send_read(&self, request: RequestBuilder) -> Result<Response, Error> {
+            let request = request.build()?;
+            let mut delay = self.first_retry_delay;
+            for _ in 0..MAX_RETRIES {
+                // Requests carry no body or a buffered JSON one, so they clone.
+                let attempt = request.try_clone().expect("buffered request body");
+                let response = self.client.execute(attempt).await?;
+                if !matches!(
+                    response.status(),
+                    StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+                ) {
+                    return Ok(response);
+                }
+                tokio::time::sleep(delay).await;
+                delay *= 2;
+            }
+            Ok(self.client.execute(request).await?)
         }
 
         async fn handle_response<T: DeserializeOwned>(
@@ -112,8 +139,123 @@ pub mod default {
     #[cfg(test)]
     mod tests {
         use httpmock::prelude::*;
+        use serde_json::json;
 
         use super::*;
+
+        fn client(rpc_endpoint: String) -> HttpClient {
+            HttpClient {
+                first_retry_delay: Duration::ZERO,
+                ..HttpClient::new(rpc_endpoint)
+            }
+        }
+
+        #[tokio::test]
+        async fn retries_rate_limited_and_unavailable_requests() {
+            let server = MockServer::start();
+            // httpmock serves mocks in creation order, so the error mocks
+            // answer first until their call limits run out.
+            let limited = server.mock(|when, then| {
+                when.method(GET).path("/head");
+                then.status(429).up_to_n_times(MAX_RETRIES as usize);
+            });
+            let head = server.mock(|when, then| {
+                when.method(GET).path("/head");
+                then.status(200).json_body(json!("BLock"));
+            });
+            let unavailable = server.mock(|when, then| {
+                when.method(POST)
+                    .path("/normalized")
+                    .json_body(json!({"mode": "x"}));
+                then.status(503).up_to_n_times(1);
+            });
+            let normalized = server.mock(|when, then| {
+                when.method(POST)
+                    .path("/normalized")
+                    .json_body(json!({"mode": "x"}));
+                then.status(200).json_body(json!({"int": "1"}));
+            });
+
+            let client = client(server.base_url());
+            let block: String = client.get("/head").await.unwrap();
+            let value: serde_json::Value = client
+                .post::<_, _, ()>("/normalized", &json!({"mode": "x"}), None)
+                .await
+                .unwrap();
+
+            assert_eq!(block, "BLock");
+            assert_eq!(value, json!({"int": "1"}));
+            limited.assert_calls(MAX_RETRIES as usize);
+            head.assert_calls(1);
+            unavailable.assert_calls(1);
+            normalized.assert_calls(1);
+        }
+
+        #[tokio::test]
+        async fn returns_the_error_after_the_last_retry() {
+            let server = MockServer::start();
+            let unavailable = server.mock(|when, then| {
+                when.method(GET).path("/unavailable");
+                then.status(503)
+                    .body(r#"{"error_msg":"Upstream at capacity, retry later"}"#);
+            });
+
+            let result = client(server.base_url())
+                .get::<serde_json::Value>("/unavailable")
+                .await;
+            assert!(matches!(
+                result,
+                Err(Error::RpcErrorPlain { description })
+                    if description.contains("Upstream at capacity")
+            ));
+            unavailable.assert_calls(MAX_RETRIES as usize + 1);
+        }
+
+        #[tokio::test]
+        async fn does_not_retry_other_errors() {
+            let server = MockServer::start();
+            let rejected = server.mock(|when, then| {
+                when.method(POST).path("/normalized");
+                then.status(401);
+            });
+
+            let result = client(server.base_url())
+                .post::<_, serde_json::Value, ()>("/normalized", &json!({}), None)
+                .await;
+            assert!(matches!(result, Err(Error::RpcErrorPlain { .. })));
+            rejected.assert_calls(1);
+        }
+
+        #[tokio::test]
+        async fn does_not_resend_injections() {
+            let server = MockServer::start();
+            let unavailable = server.mock(|when, then| {
+                when.method(POST).path("/injection/operation");
+                then.status(503)
+                    .body(r#"{"error_msg":"Upstream at capacity, retry later"}"#);
+            });
+
+            let result = client(server.base_url())
+                .post::<_, serde_json::Value, ()>("/injection/operation", &json!("6c00"), None)
+                .await;
+            assert!(matches!(result, Err(Error::RpcErrorPlain { .. })));
+            unavailable.assert_calls(1);
+        }
+
+        #[tokio::test]
+        async fn returns_request_construction_errors() {
+            let client = client("not a url".into());
+            assert!(matches!(
+                client.get::<serde_json::Value>("/head").await,
+                Err(Error::HttpError { .. })
+            ));
+            assert!(matches!(
+                client
+                    .post::<_, serde_json::Value, ()>("/normalized", &json!({}), None)
+                    .await,
+                Err(Error::HttpError { .. })
+            ));
+        }
 
         #[tokio::test]
         async fn error_without_content_type_is_returned_instead_of_panicking() {
@@ -123,7 +265,7 @@ pub mod default {
                 then.status(503).body("temporarily unavailable");
             });
 
-            let client = HttpClient::new(server.base_url());
+            let client = client(server.base_url());
             let result = client.get::<serde_json::Value>("/unavailable").await;
             match result {
                 Err(Error::RpcErrorPlain { description }) => {
@@ -143,7 +285,7 @@ pub mod default {
                     .body(r#"[{"kind":"temporary","id":"node.unavailable"}]"#);
             });
 
-            let client = HttpClient::new(server.base_url());
+            let client = client(server.base_url());
             let result = client.get::<serde_json::Value>("/unavailable").await;
             assert!(matches!(result, Err(Error::RpcErrors(_))));
         }
@@ -159,7 +301,7 @@ pub mod default {
                     .body(oversized);
             });
 
-            let client = HttpClient::new(server.base_url());
+            let client = client(server.base_url());
             match client.get::<serde_json::Value>("/huge").await {
                 Err(Error::ResponseTooLarge { limit }) => assert_eq!(limit, MAX_RESPONSE_BYTES),
                 other => panic!("expected response too large error, got {other:?}"),
@@ -181,6 +323,7 @@ pub mod default {
             Self {
                 rpc_endpoint,
                 client,
+                first_retry_delay: FIRST_RETRY_DELAY,
             }
         }
 
@@ -190,7 +333,7 @@ pub mod default {
 
         /// Convenience method to make a `GET` request to a URL.
         async fn get<T: DeserializeOwned>(&self, url: &str) -> Result<T, Error> {
-            self.handle_response(self.client.get(self.url(url)).send().await?)
+            self.handle_response(self.send_read(self.client.get(self.url(url))).await?)
                 .await
         }
 
@@ -200,8 +343,11 @@ pub mod default {
             url: &str,
             query: &Q,
         ) -> Result<T, Error> {
-            self.handle_response(self.client.get(self.url(url)).query(query).send().await?)
-                .await
+            self.handle_response(
+                self.send_read(self.client.get(self.url(url)).query(query))
+                    .await?,
+            )
+            .await
         }
 
         /// Convenience method to make a `POST` request to a URL.
@@ -211,15 +357,15 @@ pub mod default {
             body: &B,
             query: Option<&Q>,
         ) -> Result<T, Error> {
-            self.handle_response(
-                self.client
-                    .post(self.url(url))
-                    .query(&query)
-                    .json(body)
-                    .send()
-                    .await?,
-            )
-            .await
+            let request = self.client.post(self.url(url)).query(&query).json(body);
+            // Injections write: a 429 or 503 does not prove the node ignored
+            // the operation or block, so only the caller can decide to resend.
+            let response = if url.starts_with("/injection/") {
+                request.send().await?
+            } else {
+                self.send_read(request).await?
+            };
+            self.handle_response(response).await
         }
 
         /// Convenience method to make a `PATCH` request to a URL.
